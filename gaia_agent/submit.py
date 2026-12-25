@@ -9,7 +9,7 @@ import json
 import requests
 
 from gaia_agent import config
-from gaia_agent.formatter import tidy_answer
+from gaia_agent.checks import clean_answer
 from gaia_agent.questions import load_course_task_ids, load_questions
 from gaia_agent.run_log import RunLog, choose_final_results, has_answer
 
@@ -54,12 +54,16 @@ def collect_answers(run_folder, questions):
     """Take the final answer of every course question from a run.
 
     Returns:
-        A tuple (answers, flags): dicts of task_id -> answer and task_id -> list of flags.
+        A tuple (answers, doubts): dicts of task_id -> answer and task_id -> note (str),
+        empty for an answer without doubt.
     """
-    final_results = choose_final_results(RunLog.open(run_folder).read_results())
+    run_log = RunLog.open(run_folder)
+    if run_log.is_from_version_one():
+        raise ValueError("This run is from version 1. Submit it from the branch version-1.")
+    final_results = choose_final_results(run_log.read_results())
 
     answers = {}
-    flags = {}
+    doubts = {}
     missing_task_ids = []
     for question in questions:
         task_id = question["task_id"]
@@ -69,9 +73,8 @@ def collect_answers(run_folder, questions):
             missing_task_ids.append(task_id)
             continue
 
-        # Older runs were made before this tidying existed, so it is done here as well.
-        answers[task_id] = tidy_answer(question.get("question", ""), str(result["final_answer"]))
-        flags[task_id] = result.get("flags") or []
+        answers[task_id] = clean_answer(str(result["final_answer"]))
+        doubts[task_id] = "ran out of steps" if result.get("hit_step_limit") else ""
 
     if missing_task_ids:
         raise ValueError(
@@ -79,7 +82,7 @@ def collect_answers(run_folder, questions):
             + ", ".join(missing_task_ids)
         )
 
-    return answers, flags
+    return answers, doubts
 
 
 def submit_run(run_folder, username, code_link, ask_user=input):
@@ -92,7 +95,7 @@ def submit_run(run_folder, username, code_link, ask_user=input):
         raise ValueError("Both the username and the code link are needed")
 
     load_course_task_ids()  # stops here if we do not have all 20 questions
-    answers, flags = collect_answers(run_folder, load_questions())
+    answers, doubts = collect_answers(run_folder, load_questions())
 
     # The course compares the text exactly, so "FINAL ANSWER" would make an answer wrong.
     for task_id, answer in answers.items():
@@ -106,8 +109,8 @@ def submit_run(run_folder, username, code_link, ask_user=input):
     print(f"Run:       {run_folder}")
     print()
     for number, (task_id, answer) in enumerate(answers.items(), start=1):
-        flag_note = f"   [flags: {', '.join(flags[task_id])}]" if flags[task_id] else ""
-        print(f"{number:2}. {task_id}: {answer}{flag_note}")
+        doubt_note = f"   [{doubts[task_id]}]" if doubts[task_id] else ""
+        print(f"{number:2}. {task_id}: {answer}{doubt_note}")
 
     # ---- Ask ----
 

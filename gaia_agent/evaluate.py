@@ -10,6 +10,7 @@ the 20 course questions in the same file, so the rules here are strict:
 """
 
 import json
+import operator
 import random
 import tempfile
 from pathlib import Path
@@ -20,6 +21,7 @@ from huggingface_hub import hf_hub_download
 from gaia_agent import config
 from gaia_agent.questions import load_course_task_ids
 from gaia_agent.run_log import RunLog, choose_final_results
+from gaia_agent.scoring import is_right_for_gaia
 
 
 # =====================================================================
@@ -82,7 +84,7 @@ def choose_practice_rows(rows):
         A list of NUMBER_OF_PRACTICE_QUESTIONS rows (fewer if there are not enough).
     """
     # Sorting first means the choice does not depend on the order of the rows in the file.
-    sorted_rows = sorted(rows, key=lambda row: row["task_id"])
+    sorted_rows = sorted(rows, key=operator.itemgetter("task_id"))
 
     rows_with_attachment = []
     rows_without_attachment = []
@@ -165,12 +167,14 @@ def build_practice_set(refresh: bool = False) -> list[dict]:
 # =====================================================================
 
 def check_answers(task_answers):
-    """Check a list of (task_id, answer) pairs against the practice answers.
+    """Check a list of (task_id, answer) pairs against the practice answers. Course questions
+    are refused.
 
-    Exact match, after removing spaces at the start and end. Course questions are refused.
+    "strict" is the exact match of the course, after removing spaces at the start and end.
+    "gaia" is the comparison of GAIA's own scorer.
 
     Returns:
-        A list of bools in the same order as the pairs.
+        A list of dicts {"strict": bool, "gaia": bool} in the same order as the pairs.
     """
     course_task_ids = load_course_task_ids()
     for task_id, _ in task_answers:
@@ -185,16 +189,21 @@ def check_answers(task_answers):
             raise ValueError(f"Task {task_id} is not in the practice set")
 
         given_answer = str(answer or "").strip()
-        verdicts.append(given_answer == correct_answers[task_id].strip())
+        correct_answer = correct_answers[task_id].strip()
+        verdicts.append({
+            "strict": given_answer == correct_answer,
+            # An empty answer is never right, whatever the comparison would say.
+            "gaia": bool(given_answer) and is_right_for_gaia(given_answer, correct_answer),
+        })
 
     return verdicts
 
 
-def score_run(run_folder) -> dict[str, bool]:
+def score_run(run_folder) -> dict[str, dict]:
     """Score the final answers of a practice run.
 
     Returns:
-        A dict of task_id -> True if the final answer is exactly right.
+        A dict of task_id -> {"strict": bool, "gaia": bool}.
     """
     run_log = RunLog.open(run_folder)
     final_results = choose_final_results(run_log.read_results())
@@ -206,7 +215,7 @@ def score_run(run_folder) -> dict[str, bool]:
     verdicts = check_answers(task_answers)
 
     scores = {}
-    for (task_id, _), is_correct in zip(task_answers, verdicts):
-        scores[task_id] = is_correct
+    for (task_id, _), verdict in zip(task_answers, verdicts):
+        scores[task_id] = verdict
 
     return scores

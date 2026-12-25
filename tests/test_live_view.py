@@ -1,4 +1,4 @@
-"""Tests for the live view in the terminal."""
+"""Tests for the lines in the terminal."""
 
 import io
 
@@ -6,7 +6,7 @@ import pytest
 from rich.console import Console
 
 from gaia_agent import config, live_view
-from gaia_agent.run_log import RunLog
+from gaia_agent.runner import Job
 
 
 @pytest.fixture
@@ -18,30 +18,18 @@ def screen(monkeypatch):
     return text
 
 
-def test_run_log_shows_events_without_keys(screen, tmp_path, monkeypatch):
+def test_one_line_per_start_end_and_tie_break(screen, monkeypatch):
     monkeypatch.setattr(config, "SECRET_VALUES", ["my-secret"])
-    run_log = RunLog(tmp_path / "run", {})
-    run_log.show_event = live_view.show_event
+    job = Job({"task_id": "abcdefgh-123"}, "tie_break", ["[1]\nmy-secret", "2"])
 
-    run_log.write_event("tool_call", tool="web_search", inputs={"query": "cats my-secret"},
-                        output="[proven] a result", duration_seconds=1.2)
+    live_view.show_start(job, "some-model")
+    live_view.show_tie_break(job)
+    live_view.show_end({"task_id": "abcdefgh-123", "attempt_name": "first", "status": "answered",
+                        "final_answer": "a" * 500, "seconds": 3, "steps_used": 2})
 
-    assert "web_search" in screen.getvalue()
-    assert "[proven] a result" in screen.getvalue()
+    lines = screen.getvalue().strip().splitlines()
+    assert len(lines) == 3
+    assert all("abcdefgh" in line for line in lines)
+    assert "[1]" in lines[1]
     assert "my-secret" not in screen.getvalue()
-
-
-def test_long_text_is_cut(screen):
-    live_view.show_event({"event_type": "format", "after": "a" * 5000})
-
-    assert "more characters in the log" in screen.getvalue()
-
-
-def test_broken_event_does_not_stop_the_run(screen):
-    live_view.show_event({"event_type": "tool_call"})
-
-
-def test_other_events_are_not_shown(screen):
-    live_view.show_event({"event_type": "lessons", "lessons": "text"})
-
-    assert screen.getvalue() == ""
+    assert lines[2].endswith("...")

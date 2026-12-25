@@ -12,65 +12,79 @@ from gaia_agent.run_log import RunLog
 def use_temporary_folders(tmp_path, monkeypatch):
     """Use temporary folders, a fake practice answer and no course questions."""
     answers_file = tmp_path / "answers.json"
-    answers_file.write_text(json.dumps({"a": "right"}), encoding="utf-8")
+    answers_file.write_text(json.dumps({"a": "Secret Town"}), encoding="utf-8")
 
     monkeypatch.setattr(config, "RUNS_FOLDER", tmp_path / "runs")
     monkeypatch.setattr(evaluate, "PRACTICE_ANSWERS_FILE", answers_file)
     monkeypatch.setattr(evaluate, "load_course_task_ids", lambda: {"course-1"})
 
 
-def make_run(label, task_id="a", final_answer="right"):
-    """Write a small run with one question, two searches and one failed step."""
+def make_run(label, task_id="a", first="Secret Town", second="secret town.", tie_break=None):
+    """Write a small run with one question."""
     log = RunLog.create(label, {})
-    place = {"task_id": task_id, "pass_number": 1}
+    log.write_event("tool_call", task_id=task_id, tool="web_search", error="down",
+                    problem="error text")
+    log.write_event("guard_block", task_id=task_id, rule="https://x.org: discusses the benchmark")
+    log.write_event("model_call", task_id=task_id, cost_usd=0.25)
 
-    log.write_event("tool_call", **place, step_number=1, tool="search",
-                    inputs={"query": "bad words"}, output="", error=None, problem="empty result",
-                    duration_seconds=1.5, cache_hit=False)
-    log.write_event("result_check", **place, step_number=2, verdict="no", unhelpful_in_a_row=1)
-    for _ in range(2):
-        log.write_event("tool_call", **place, step_number=2, tool="search",
-                        inputs={"query": "good words"}, output="page", error=None,
-                        problem=None, duration_seconds=1.0, cache_hit=False)
-    log.write_event("result_check", **place, step_number=3, verdict="yes", unhelpful_in_a_row=0)
-    log.write_event("agent_step", **place, step_number=3, error="NameError")
-
-    log.write_result({**place, "final_answer": final_answer, "raw_answer": final_answer,
-                      "answer_before_check": "wrong", "flags": ["step_limit"], "requests": 4,
-                      "input_tokens": 100, "output_tokens": 20, "seconds": 9.0, "error": None})
+    attempts = {"first": first, "second": second}
+    if tie_break is not None:
+        attempts["tie_break"] = tie_break
+    for attempt_name, answer in attempts.items():
+        log.write_result({"task_id": task_id, "attempt_name": attempt_name,
+                          "final_answer": answer, "seconds": 10.0, "cost_usd": 0.1,
+                          "error": None})
+    log.finish("finished", 90.0)
 
     return log.run_folder
 
 
-def test_summary_covers_the_logs_and_is_saved():
-    run_folder = make_run("first")
+def test_summary_shows_scores_costs_and_failures():
+    run_folder = make_run("first", first="secret town")
 
     summary = report.summarise_run(run_folder)
 
     assert (run_folder / "summary.md").read_text(encoding="utf-8") == summary
-    assert "Score: 1 of 1" in summary
-    assert "a: step_limit" in summary
-    assert "| search | 3 | 0 | 1 | 1 | 0 | 3.5 |" in summary
-    assert "the check FIXED the answer" in summary
-    assert "bad words" in summary.split("-> worked:")[0]
-    assert "good words" in summary.split("-> worked:")[1]
-    assert "called 2 times" in summary
-    assert "NameError" in summary
+    assert "Strict score (course): 0 of 1" in summary
+    assert "GAIA score: 1 of 1" in summary
+    assert "| a | yes | first | 20 | RM0.832 | right (GAIA only) |" in summary
+    assert "Total cost: RM1.040" in summary
+    assert "Wall-clock minutes: 1.5" in summary
+    assert "| web_search | 1 | 1 |" in summary
+    assert "- discusses the benchmark: 1" in summary
+    assert "Secret Town" not in summary  # the correct answer is never shown
+
+
+def test_wrong_answer_and_tie_break_are_reported():
+    summary = report.summarise_run(make_run("first", first="x", second="y", tie_break="z"))
+
+    assert "| a | no | tie_break | 30 |" in summary
+    assert "wrong" in summary
+    assert "Secret Town" not in summary
 
 
 def test_course_run_has_no_score():
     summary = report.summarise_run(make_run("real", task_id="course-1"))
 
-    assert "Score:" not in summary
-    assert "Only known for practice runs." in summary
+    assert "score" not in summary
+    assert "| course-1 | yes | first |" in summary
 
 
 def test_comparison_shows_changed_answers_and_scores():
     comparison = report.compare_runs(
-        make_run("first"), make_run("second", final_answer="other | answer")
+        make_run("first"), make_run("second", first="other | answer", second="other | answer")
     )
 
-    assert "Score: 1 of 1 -> 0 of 1" in comparison
+    assert "Strict score (course): 1 of 1 -> 0 of 1" in comparison
     assert "right -> wrong" in comparison
     assert "other \\| answer" in comparison
-    assert "Requests: 4 -> 4" in comparison
+
+
+def test_a_run_of_version_1_is_named_as_such(tmp_path):
+    old_folder = tmp_path / "old_run"
+    old_folder.mkdir()
+    (old_folder / "run.json").write_text('{"settings": {}}', encoding="utf-8")
+
+    assert "version 1" in report.summarise_run(old_folder)
+    assert "version 1" in report.compare_runs(make_run("new"), old_folder)
+    assert not (old_folder / "summary.md").exists()

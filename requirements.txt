@@ -4,6 +4,8 @@ huggingface_hub
 google-genai
 pandas
 openpyxl
+python-pptx
+python-docx
 pyarrow
 python-dotenv
 requests

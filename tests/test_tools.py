@@ -52,7 +52,7 @@ def use_temporary_cache(tmp_path, monkeypatch):
 
 
 def make_context(attachment_path=None):
-    return tools.AttemptContext(QUESTION, 1, FakeRunLog(), LeakGuard(QUESTION), attachment_path)
+    return tools.AttemptContext(QUESTION, "first", FakeRunLog(), LeakGuard(QUESTION), attachment_path)
 
 
 def wrap(inner_tool, context):
@@ -134,31 +134,37 @@ def test_media_tool_rejects_other_websites(monkeypatch):
     assert tools.is_youtube_link("https://www.youtube.com/watch?v=abc")
 
 
-def test_daily_quota_inside_the_media_tool_is_remembered(monkeypatch):
-    class QuotaModels:
-        def generate_content(self, **request):
-            raise RuntimeError("429 RESOURCE_EXHAUSTED GenerateRequestsPerDayPerProject quota")
-
-    class QuotaClient:
-        models = QuotaModels()
-
-    monkeypatch.setattr(tools, "create_media_client", QuotaClient)
+def test_the_media_limit_fails_only_the_tool(monkeypatch):
+    monkeypatch.setattr(config, "GEMINI_LIMIT_USD", 0)
+    monkeypatch.setattr(tools, "create_media_client", lambda: None)
     context = make_context()
 
-    wrap(tools.AskMediaTool(context), context)("what?", "https://youtu.be/abc")
+    output = wrap(tools.AskMediaTool(context), context)("what?", "https://youtu.be/abc")
 
-    assert context.daily_quota_reached
+    assert "spending limit" in output
 
 
-def test_file_readers_are_only_added_for_an_attachment(tmp_path):
-    attached_file = tmp_path / "abc-123.py"
-    attached_file.write_text("print(1)", encoding="utf-8")
+def test_there_are_no_file_reading_tools(tmp_path):
+    names = [tool.name for tool in tools.build_tools(make_context(tmp_path / "abc-123.mp3"))]
 
-    names_without_file = [tool.name for tool in tools.build_tools(make_context())]
-    tools_with_file = tools.build_tools(make_context(attached_file))
+    assert names == ["web_search", "wikipedia_search", "visit_webpage", "ask_media"]
 
-    assert "read_text_attachment" not in names_without_file
-    assert tools_with_file[-1]() == "print(1)"
+
+def test_a_saved_result_is_put_in_place_in_one_go(tmp_path, monkeypatch):
+    cache_path = tmp_path / "cache" / "result.json"
+    tools.write_cache(cache_path, "first")
+    tools.write_cache(cache_path, "second")
+    assert tools.read_cache(cache_path) == "second"
+    assert list(cache_path.parent.iterdir()) == [cache_path]
+
+    # Another process reading the file can make the replace fail. That must not stop anything.
+    def refuse(self, target):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(type(cache_path), "replace", refuse)
+    tools.write_cache(cache_path, "third")
+    assert tools.read_cache(cache_path) == "second"
+    assert list(cache_path.parent.iterdir()) == [cache_path]
 
 
 def make_executor(guarded_tools):
@@ -205,28 +211,10 @@ def test_wikipedia_result_starts_with_the_note_about_tables(monkeypatch):
     assert output.endswith(article)
 
 
-@pytest.mark.parametrize("model_id, stops_the_run", [
-    ("gemini-3.8-flash", True),
-    ("deepseek/some-model", False),  # it has its own account, so it can carry on
-])
-def test_gemini_limit_only_stops_a_gemini_run(monkeypatch, model_id, stops_the_run):
-    monkeypatch.setattr(config, "SPENDING_LIMIT_USD", 0)
-    context = make_context()
-    context.model_id = model_id
-    ask_media = wrap(tools.AskMediaTool(context), context)
-    monkeypatch.setattr(tools, "create_media_client", lambda: None)
-
-    output = ask_media(question="what?", source="https://www.youtube.com/watch?v=x")
-
-    assert "spending limit" in output
-    assert context.daily_quota_reached == stops_the_run
-
-
 @pytest.mark.parametrize("model_id, file_name, source, goes_to_gemini", [
     ("deepseek/some-model", "board.png", "attachment", False),
     ("deepseek/some-model", "memo.mp3", "attachment", True),
     ("deepseek/some-model", "board.png", "https://youtu.be/abc", True),
-    ("gemini-3.8-flash", "board.png", "attachment", True),
 ])
 def test_chooses_who_looks_at_the_media(tmp_path, model_id, file_name, source, goes_to_gemini):
     context = make_context(tmp_path / file_name)

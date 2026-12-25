@@ -8,6 +8,7 @@ The dataset folder also holds the metadata files, and those contain the ANSWERS.
 we only download a file whose name is exactly <task_id>.<extension>.
 """
 
+import os
 import re
 import shutil
 import tempfile
@@ -136,7 +137,17 @@ def fetch_attachment(question) -> Path | None:
 
     # ---- Download: course API first, then the dataset ----
 
-    if not download_from_course_api(task_id, destination):
-        download_from_dataset(file_name, destination)
+    # Two attempts at one question can download the same file at the same time. Each one writes
+    # its own temporary file, so that nobody ever reads a half written one.
+    partial_file = destination.with_name(f"{destination.name}.{os.getpid()}.part")
+    if not download_from_course_api(task_id, partial_file):
+        download_from_dataset(file_name, partial_file)
+
+    try:
+        partial_file.replace(destination)
+    except OSError:
+        if not destination.exists():
+            raise
+        partial_file.unlink(missing_ok=True)  # another process saved it first
 
     return destination

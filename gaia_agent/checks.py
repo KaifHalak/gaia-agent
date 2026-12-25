@@ -1,11 +1,10 @@
 """
 Simple checks that plain code can do, without asking a model.
 
-There are four kinds of checks here:
+There are three kinds of checks here:
     1. Is a tool result broken? (empty, an error, cut off or unreadable)
-    2. What did the agent write in its thoughts? (its verdict on a result, and its checklist)
-    3. Is the answer really an answer, and not a piece of code?
-    4. Did the model carry on after its code, and invent the results?
+    2. Is the answer really an answer, and not code, a tool call or an explanation?
+    3. Did the model carry on after its code, and invent the results?
 """
 
 import ast
@@ -37,6 +36,23 @@ ERROR_STARTS = (
 TRUNCATION_NOTE = "This content has been truncated"  # written by VisitWebpageTool
 PDF_MARKER = "%PDF-"  # the first characters of every PDF file
 PDF_MARKER_SEARCH_LENGTH = 1000  # the marker is at the very start of the file
+
+# Signs that the model wrote a tool call as text instead of an answer
+TOOL_CALL_SIGNS = ["<tool", "tool_call", "<function", "<invoke", "DSML", "final_answer("]
+
+# Marks that can wrap a whole answer without being part of it
+WRAPPING_MARKS = [("**", "**"), ('"', '"'), ("'", "'"), ("`", "`"), ("\u201c", "\u201d")]
+FINAL_ANSWER_LABEL = r"^\**\s*final answer\s*\**\s*:\s*"
+
+# A full stop is only removed from a few words, never from a whole sentence or an abbreviation.
+MAX_WORDS_WITHOUT_FULL_STOP = 5
+ABBREVIATIONS = ["co", "corp", "etc", "inc", "jr", "ltd", "sr", "st"]
+
+# Ways in which a model starts to explain instead of answering
+EXPLANATION_STARTS = (
+    "I could not", "I cannot", "I can't", "I was unable", "I am unable", "I'm unable",
+    "Unfortunately", "Based on ", "Thought:",
+)
 
 
 # =====================================================================
@@ -87,56 +103,6 @@ def is_same_query(first, second):
 
 
 # =====================================================================
-# The agent's thoughts
-# =====================================================================
-
-def read_usefulness(text):
-    """Find the line "Last result useful: yes|partly|no" in the agent's thoughts.
-
-    Returns:
-        "yes", "partly" or "no", or None when there is no verdict.
-    """
-    # "(?!\s*\|)" skips the template itself, "yes|partly|no", in case the model copies it.
-    pattern = r"last result useful\s*:[\s*`]*(yes|partly|no)\b(?!\s*\|)"
-    verdicts = re.findall(pattern, text or "", flags=re.IGNORECASE)
-    if not verdicts:
-        return None
-
-    return verdicts[-1].lower()
-
-
-def read_checklist(text):
-    """Find the checklist lines in the agent's thoughts.
-
-    One line looks like this: - [proven] born in 1990 (wikipedia)
-
-    Returns:
-        A list of dicts with "condition", "status" (open, proven or disproven) and "source".
-    """
-    pattern = r"^\s*[-*]\s*\[(open|proven|disproven)\]\s*(.+?)\s*$"
-
-    checklist = []
-    for line in (text or "").split("\n"):
-        match = re.match(pattern, line, flags=re.IGNORECASE)
-        if match is None:
-            continue
-
-        status = match.group(1).lower()
-        condition = match.group(2)
-
-        # The source is the last (...) on the line. It is optional.
-        source = ""
-        source_match = re.match(r"^(.*\S)\s*\(([^()]*)\)$", condition)
-        if source_match is not None:
-            condition = source_match.group(1)
-            source = source_match.group(2)
-
-        checklist.append({"condition": condition, "status": status, "source": source})
-
-    return checklist
-
-
-# =====================================================================
 # The answer
 # =====================================================================
 
@@ -164,6 +130,70 @@ def looks_like_code(answer):
 
     # ast.Expr is a value on its own, ie a word or a number. Anything else is an instruction.
     return any(not isinstance(node, ast.Expr) for node in syntax_tree.body)
+
+
+def is_not_an_answer(answer):
+    """Decide whether the agent ended with something else than an answer.
+
+    Returns:
+        True for an empty text, code, a tool call written as text, or an explanation.
+    """
+    text = answer.strip()
+    if not text:
+        return True
+    if looks_like_code(text):
+        return True
+    if any(sign in text for sign in TOOL_CALL_SIGNS):
+        return True
+    if text.startswith(EXPLANATION_STARTS):
+        return True
+
+    return len(text.split()) > config.MAX_ANSWER_WORDS
+
+
+def remove_wrapping_marks(text):
+    """Returns the text (str) without quotes or bold marks around the WHOLE of it."""
+    for opening_mark, closing_mark in WRAPPING_MARKS:
+        is_wrapped = (
+            len(text) >= len(opening_mark) + len(closing_mark)
+            and text.startswith(opening_mark)
+            and text.endswith(closing_mark)
+        )
+        # '"Alpha" and "Beta"' starts and ends with a quote, but is not ONE quoted text.
+        inner_text = text[len(opening_mark):-len(closing_mark)]
+        if is_wrapped and opening_mark not in inner_text:
+            return inner_text.strip()
+
+    return text
+
+
+def remove_full_stop(text):
+    """Returns the text (str) without the full stop at the end of a short answer."""
+    words = text.split()
+    has_one_full_stop = text.endswith(".") and text.count(".") == 1
+    if not has_one_full_stop or len(words) > MAX_WORDS_WITHOUT_FULL_STOP:
+        return text
+    if words[-1].rstrip(".").lower() in ABBREVIATIONS:
+        return text
+
+    return text[:-1].rstrip()
+
+
+def clean_answer(answer):
+    """Remove marks around an answer that are not part of it. Nothing is ever added.
+
+    Returns:
+        The cleaned answer (str).
+    """
+    text = remove_wrapping_marks(answer.strip())  # ie "**Final answer: 42**"
+    text = re.sub(FINAL_ANSWER_LABEL, "", text, flags=re.IGNORECASE).strip()
+    text = text.removeprefix("** ").strip()  # left over from "**Final answer:** 42"
+
+    # The full stop can sit inside or outside the quotes, so the marks are removed before and after.
+    text = remove_wrapping_marks(text)
+    text = remove_full_stop(text)
+
+    return remove_wrapping_marks(text)
 
 
 # =====================================================================

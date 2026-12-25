@@ -19,23 +19,6 @@ def test_recognises_repeated_queries():
     assert not checks.is_same_query("Brookfield library", "Brookfield mayor")
 
 
-def test_reads_the_usefulness_verdict():
-    assert checks.read_usefulness("I wanted X.\nLast result useful: partly\nNext...") == "partly"
-    assert checks.read_usefulness("**Last result useful:** No") == "no"
-    assert checks.read_usefulness("Last result useful: yes|partly|no") is None
-    assert checks.read_usefulness("nothing here") is None
-
-
-def test_reads_the_checklist():
-    thought = "- [open] born in 1990 (wikipedia)\n- [proven] only one (two) left\nother text"
-
-    checklist = checks.read_checklist(thought)
-
-    assert checklist[0] == {"condition": "born in 1990", "status": "open", "source": "wikipedia"}
-    assert checklist[1]["status"] == "proven"
-    assert len(checklist) == 2
-
-
 def test_code_is_not_an_answer():
     assert checks.looks_like_code("```python\nprint(1)")
     assert checks.looks_like_code("<code>x</code>")
@@ -46,6 +29,31 @@ def test_normal_answers_are_not_code():
     for answer in ["3", "x = 5", "Paris, London", "a\nb", "apples, pears", "3.14", "Nf6",
                    "```\n3\n```", "import"]:
         assert not checks.looks_like_code(answer), answer
+
+
+def test_tool_calls_and_explanations_are_not_answers():
+    for text in ["", "<tool_call>x", "DSML something", "final_answer(3)",
+                 "I cannot find it.", "Unfortunately, no.", "word " * 80]:
+        assert checks.is_not_an_answer(text), text
+    for text in ["42", "Paris, London", "I", "I Am Legend"]:
+        assert not checks.is_not_an_answer(text), text
+
+
+def test_answers_are_cleaned_and_nothing_is_added():
+    cleaned = {
+        '"Paris."': "Paris",
+        "**FINAL ANSWER:** 42.": "42",
+        "**Final answer: 42**": "42",
+        "FINAL ANSWER: `x`": "x",
+        '"Alpha" and "Beta"': '"Alpha" and "Beta"',
+        "Acme Inc.": "Acme Inc.",
+        "U.S.A.": "U.S.A.",
+        "3.5": "3.5",
+        "2**3": "2**3",
+        "1200": "1200",
+    }
+    for answer, expected in cleaned.items():
+        assert checks.clean_answer(answer) == expected, answer
 
 
 def test_imagined_text_after_the_code_is_cut():

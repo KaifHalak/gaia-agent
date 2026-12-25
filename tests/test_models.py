@@ -1,22 +1,20 @@
 """Tests for the logged model. LiteLLM itself is replaced, so no request is sent."""
 
-import os
+import json
 from types import SimpleNamespace
 
-# Stops LiteLLM from downloading its price list when it is imported.
-os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
-
+import httpx
 import pytest
 from smolagents import ChatMessage, LiteLLMModel, MessageRole, TokenUsage
 
-from gaia_agent import config, models
+from gaia_agent import config, models, spending
 
 
 def make_model(events):
     def log_event(event_type, **details):
         events.append({"event_type": event_type, **details})
 
-    return models.LoggedModel("some-model", log_event)
+    return models.LoggedModel("some/model", log_event, "run-1")
 
 
 def test_logs_and_counts_every_call(monkeypatch):
@@ -37,44 +35,31 @@ def test_logs_and_counts_every_call(monkeypatch):
     assert model.purpose == "agent"
 
 
-def test_daily_quota_becomes_its_own_error(monkeypatch):
+def test_no_credits_become_their_own_error(monkeypatch):
     def fake_generate(self, messages, **arguments):
-        raise RuntimeError('429 quotaId: "GenerateRequestsPerDayPerProjectPerModel"')
+        raise RuntimeError("Error code: 402 - insufficient credits")
 
     monkeypatch.setattr(LiteLLMModel, "generate", fake_generate)
     model = make_model([])
 
-    with pytest.raises(models.DailyQuotaReachedError):
+    with pytest.raises(models.CreditsUsedUpError):
         models.ask_model(model, "hi", "format")
 
-    assert model.daily_quota_reached
+    assert model.is_out_of_credits
 
 
 def test_only_temporary_errors_are_retried():
-    per_minute_error = RuntimeError("429 quota GenerateRequestsPerMinute")
-    per_day_error = RuntimeError("429 quota GenerateRequestsPerDay")
-
-    assert models.is_temporary_error(per_minute_error)
+    assert models.is_temporary_error(RuntimeError("429 rate limit"))
     assert models.is_temporary_error(RuntimeError("503 UNAVAILABLE"))
-    assert not models.is_temporary_error(per_day_error)
+    assert not models.is_temporary_error(RuntimeError("402 Payment Required"))
     assert not models.is_temporary_error(RuntimeError("invalid api key"))
-
-
-def test_empty_credits_stop_the_run_like_the_daily_quota():
-    assert models.is_daily_quota_text("Error code: 402 - prepaid credits are depleted")
-    assert models.is_daily_quota_text("402 Payment Required")
-
-
-def test_a_402_inside_other_text_does_not_stop_the_run():
-    assert not models.is_daily_quota_text("the page has 402 rows")
+    assert not models.is_out_of_credits(RuntimeError("the page has 402 rows"))
 
 
 def make_replies(monkeypatch, contents):
     """Let the fake model send these texts, one per request. Returns the list that is left."""
     contents_left = list(contents)
-    choice = SimpleNamespace(
-        finish_reason="stop", provider_specific_fields={"native_finish_reason": "OTHER"}
-    )
+    choice = SimpleNamespace(finish_reason="length")
 
     def fake_generate(self, messages, **arguments):
         return ChatMessage(role=MessageRole.ASSISTANT, content=contents_left.pop(0),
@@ -93,7 +78,7 @@ def test_empty_reply_is_asked_for_again(monkeypatch):
 
     assert model.generate([]).content == "hello"
     assert model.request_count == 2  # the empty one is counted as well, it is not free
-    assert events[0]["finish_reason"] == "OTHER"
+    assert events[0]["finish_reason"] == "length"
 
 
 def test_we_give_up_after_a_few_empty_replies(monkeypatch):
@@ -116,48 +101,20 @@ def test_agent_reply_is_cut_and_the_log_keeps_all_of_it(monkeypatch):
     assert events[1]["event_type"] == "reply_cut"
 
 
-def test_only_agent_steps_are_limited(monkeypatch):
+def test_every_request_has_the_same_reply_limit(monkeypatch):
     limits = []
 
     def fake_generate(self, messages, **arguments):
         limits.append(arguments.get("max_tokens"))
-        content = "hello" if len(limits) > 1 else None
-        return ChatMessage(role=MessageRole.ASSISTANT, content=content,
-                           token_usage=TokenUsage(input_tokens=5, output_tokens=2))
+        return ChatMessage(role=MessageRole.ASSISTANT, content="hello")
 
     monkeypatch.setattr(LiteLLMModel, "generate", fake_generate)
     model = make_model([])
 
-    model.generate([])  # empty at first, so the second try gets more room
-    models.ask_model(model, "hi", "format")
+    model.generate([])
+    models.ask_model(model, "hi", "final_request")
 
-    assert limits == [config.MAX_REPLY_TOKENS, config.MAX_REPLY_TOKENS * 2, None]
-
-
-def test_broken_reply_is_asked_for_again(monkeypatch):
-    replies = [RuntimeError("Gemini finished with MALFORMED_FUNCTION_CALL"), "hello"]
-
-    def fake_generate(self, messages, **arguments):
-        reply = replies.pop(0)
-        if isinstance(reply, Exception):
-            raise reply
-        return ChatMessage(role=MessageRole.ASSISTANT, content=reply)
-
-    monkeypatch.setattr(LiteLLMModel, "generate", fake_generate)
-    model = make_model([])
-    message = ChatMessage(role=MessageRole.USER, content="a" * 400)
-
-    assert model.generate([message]).content == "hello"
-    assert model.input_tokens >= 100  # the broken reply is counted too
-
-
-def test_only_broken_replies_give_an_empty_text_instead_of_a_crash(monkeypatch):
-    def fake_generate(self, messages, **arguments):
-        raise RuntimeError("Gemini finished with MALFORMED_FUNCTION_CALL")
-
-    monkeypatch.setattr(LiteLLMModel, "generate", fake_generate)
-
-    assert make_model([]).generate([]).content == ""
+    assert limits == [config.MAX_REPLY_TOKENS] * 2
 
 
 def test_other_errors_are_still_raised(monkeypatch):
@@ -170,14 +127,69 @@ def test_other_errors_are_still_raised(monkeypatch):
         make_model([]).generate([])
 
 
-def test_each_model_uses_its_own_key(monkeypatch):
-    monkeypatch.setattr(config, "GEMINI_API_KEY", "gemini-key")
+@pytest.mark.parametrize("model_id, max_price, effort", [
+    (config.FIRST_MODEL, (0.15, 0.60), None),
+    (config.SECOND_MODEL, (0.13, 0.65), {"effort": "medium"}),
+    (config.TIE_BREAK_MODEL, (2.60, 13.00), {"effort": "medium"}),
+])
+def test_settings_of_each_model(monkeypatch, model_id, max_price, effort):
     monkeypatch.setattr(config, "OPENROUTER_API_KEY", "openrouter-key")
 
-    gemini = models.make_connection_settings("gemini-3.8-flash")
-    deepseek = models.make_connection_settings("deepseek/deepseek-v4.1-flash-1214")
+    settings = models.make_connection_settings(model_id)
 
-    assert (gemini["model_id"], gemini["api_key"]) == ("gemini/gemini-3.8-flash", "gemini-key")
-    assert deepseek["model_id"] == "openrouter/deepseek/deepseek-v4.1-flash-1214"
-    assert deepseek["api_key"] == "openrouter-key"
-    assert deepseek["extra_body"]["provider"]["max_price"] == {"prompt": 0.15, "completion": 0.60}
+    assert settings["model_id"] == f"openrouter/{model_id}"
+    assert settings["api_key"] == "openrouter-key"
+    provider = settings["extra_body"]["provider"]
+    assert provider["max_price"] == {"prompt": max_price[0], "completion": max_price[1]}
+    assert provider["require_parameters"]
+    assert settings["extra_body"]["usage"] == {"include": True}
+    assert settings["extra_body"].get("reasoning") == effort
+
+
+@pytest.mark.parametrize("cost, expected_cost", [
+    (0.000123, 0.000123),
+    (None, (1000 * 0.10 + 100 * 0.50) / 1_000_000),  # estimated from the price list
+])
+def test_the_cost_of_openrouter_goes_through_litellm(monkeypatch, cost, expected_cost):
+    """The real LiteLLM reads a made-up reply, so we know that the cost field survives it."""
+    bodies_sent = []
+    usage = {"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100}
+    if cost is not None:
+        usage["cost"] = cost
+
+    def fake_send(client, request, **arguments):
+        bodies_sent.append(json.loads(request.content))
+        choice = {"index": 0, "finish_reason": "stop",
+                  "message": {"role": "assistant", "content": "hi"}}
+        reply = {"id": "x", "object": "chat.completion", "created": 1, "model": "m",
+                 "choices": [choice], "usage": usage}
+        return httpx.Response(200, json=reply, request=request)
+
+    monkeypatch.setattr(httpx.Client, "send", fake_send)
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "fake-key")
+    events = []
+
+    def keep_event(event_type, **details):
+        events.append(details)
+
+    model = models.LoggedModel(config.SECOND_MODEL, keep_event, "run-1")
+
+    model.generate([ChatMessage(role=MessageRole.USER, content=[{"type": "text", "text": "q"}])],
+                   stop_sequences=["</code>"])
+
+    assert model.cost_usd == pytest.approx(expected_cost)
+    assert spending.read_run_cost("run-1") == pytest.approx(expected_cost)
+    assert events[-1]["cost_usd"] == pytest.approx(expected_cost)
+    assert bodies_sent[0]["stop"] == ["</code>"]
+    assert bodies_sent[0]["max_tokens"] == config.MAX_REPLY_TOKENS
+    assert bodies_sent[0]["usage"] == {"include": True}
+    assert bodies_sent[0]["provider"]["require_parameters"]
+
+
+def test_credits_reserved_by_other_requests_are_only_a_reason_to_wait():
+    error = RuntimeError("Error code: 402 - This request would exceed your available credits given "
+                         "your current in-flight requests. Retry after in-flight requests settle.")
+
+    assert not models.is_out_of_credits(error)
+    assert models.is_temporary_error(error)
+    assert models.is_out_of_credits(RuntimeError("Error code: 402 - Insufficient credits"))

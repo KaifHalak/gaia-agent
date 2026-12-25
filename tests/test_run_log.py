@@ -61,12 +61,12 @@ def test_values_that_are_not_json_become_strings(tmp_path):
 
 def test_resume_keeps_earlier_lines_and_survives_a_half_written_line():
     first_log = RunLog.create("test", {"question_set": "practice"})
-    first_log.write_result({"task_id": "a", "pass_number": 1})
+    first_log.write_result({"task_id": "a"})
     with first_log.results_file.open("a", encoding="utf-8") as results_file:
-        results_file.write('{"task_id": "b", "pa')
+        results_file.write('{"task_id": "b", "at')
 
     resumed_log = RunLog.open(first_log.run_folder)
-    resumed_log.write_result({"task_id": "c", "pass_number": 1})
+    resumed_log.write_result({"task_id": "c"})
 
     assert [result["task_id"] for result in resumed_log.read_results()] == ["a", "c"]
     assert resumed_log.settings == {"question_set": "practice"}
@@ -81,12 +81,15 @@ def test_finish_writes_totals_and_status():
     log.write_event("model_call", input_tokens=10, output_tokens=5)
     log.write_event("model_call", input_tokens=None, output_tokens=None, error="boom")
     log.write_result({"task_id": "a", "seconds": 2.5})
-    log.finish("stopped_quota")
+    log.write_event("model_call", cost_usd=0.5)
+    log.finish("stopped_quota", 10.0)
+    log.finish("stopped_quota", 5.0)
 
     run_information = json.loads(log.run_file.read_text(encoding="utf-8"))
     assert run_information["status"] == "stopped_quota"
     assert run_information["totals"] == {
-        "requests": 2, "input_tokens": 10, "output_tokens": 5, "seconds": 2.5,
+        "requests": 3, "input_tokens": 10, "output_tokens": 5, "seconds": 2.5,
+        "wall_seconds": 15.0, "cost_usd": 0.5,
     }
 
 
@@ -112,32 +115,31 @@ def test_writing_from_many_threads_keeps_every_line():
     assert len(log.read_events()) == 30
 
 
-def make_result(pass_number, final_answer, flags=(), status="answered"):
+def make_result(attempt_name, final_answer):
     """Build a small attempt result for one question."""
-    return {
-        "task_id": "a",
-        "pass_number": pass_number,
-        "status": status,
-        "final_answer": final_answer,
-        "flags": list(flags),
-    }
+    return {"task_id": "a", "attempt_name": attempt_name, "final_answer": final_answer}
 
 
 @pytest.mark.parametrize(
-    "first, second, expected_answer",
+    "first, second, tie_break, expected_attempt",
     [
-        (make_result(1, "one", ["step_limit"]), make_result(2, "two"), "two"),
-        (make_result(1, "one", ["step_limit"]), make_result(2, "two", ["step_limit"]), "one"),
-        (make_result(1, "one", ["step_limit"]), make_result(2, "two", status="error"), "one"),
-        (make_result(1, "", ["no_answer"]), make_result(2, "two", ["step_limit"]), "two"),
-        (make_result(1, "one", ["step_limit"]), make_result(2, "", status="answered"), "one"),
+        ("one", "two", "three", "tie_break"),
+        ("one", "two", "", "first"),
+        ("", "two", "", "second"),
+        ("one", "one", None, "first"),
+        ("", "two", None, "second"),
+        ("", "", None, "first"),
     ],
 )
-def test_choose_final_results(first, second, expected_answer):
-    assert choose_final_results([first, second])["a"]["final_answer"] == expected_answer
+def test_choose_final_results(first, second, tie_break, expected_attempt):
+    results = [make_result("first", first), make_result("second", second)]
+    if tie_break is not None:
+        results.append(make_result("tie_break", tie_break))
+
+    assert choose_final_results(results)["a"]["attempt_name"] == expected_attempt
 
 
 def test_choose_final_results_uses_the_newest_line_of_an_attempt():
-    results = [make_result(1, None, status="quota"), make_result(1, "retried")]
+    results = [make_result("first", None), make_result("first", "retried")]
 
     assert choose_final_results(results)["a"]["final_answer"] == "retried"

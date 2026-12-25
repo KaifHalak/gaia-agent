@@ -27,6 +27,11 @@ SEARCH_RESULTS_HEADER = "## Search Results"  # first line of every web search re
 # We only split at such a line, so a blank line inside a snippet does not cut a result in two.
 START_OF_NEXT_RESULT = r"\n\n(?=\[[^\n]*\]\(https?://)"
 
+# A text that names GAIA (in capitals, as a whole word) together with one of these words is
+# about the benchmark, and may print its answers. The Gaia space mission is not written so.
+BENCHMARK_NAME = r"\bGAIA\b"
+BENCHMARK_TALK = r"(?i:benchmark)|\bAI [Aa]gents?\b|\bLLMs?\b"
+
 ALL_RESULTS_BLOCKED_MESSAGE = (
     "All search results were blocked, because they copy the question or are published answers. "
     "Search for the facts themselves in different words."
@@ -95,6 +100,10 @@ class LeakGuard:
         self.task_id = str(question.get("task_id", "")).lower()
         self.question_words = split_into_words(question.get("question", ""))
 
+        # A question about GAIA itself must be able to read about it.
+        question_text = question.get("question", "")
+        self.is_question_about_gaia = re.search(BENCHMARK_NAME, question_text, re.IGNORECASE)
+
     def blocked_url_reason(self, url):
         """Check a web address before we open it.
 
@@ -147,6 +156,10 @@ class LeakGuard:
             return "contains a task_id field"
         if self.task_id and self.task_id in lower_case_text:
             return "contains the id of this question"
+
+        if not self.is_question_about_gaia:
+            if re.search(BENCHMARK_NAME, text) and re.search(BENCHMARK_TALK, text):
+                return "discusses the benchmark"
 
         # ---- Look for a long run of words copied from the question ----
 

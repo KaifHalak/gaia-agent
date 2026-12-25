@@ -25,14 +25,15 @@ def test_help_exits_cleanly():
     assert exit_information.value.code == 0
 
 
-def test_chooses_the_models(monkeypatch):
-    monkeypatch.setattr(main.config, "FIRST_PASS_MODEL", "")
-    monkeypatch.setattr(main.config, "SECOND_PASS_MODEL", "")
+def test_reads_the_workers():
+    parser = main.build_parser()
 
-    main.use_model_set("deepseek")
-
-    assert main.config.FIRST_PASS_MODEL.startswith("deepseek/")
-    assert main.config.SECOND_PASS_MODEL.startswith("deepseek/")  # it retries its own questions
+    assert parser.parse_args(["practice"]).workers == 12
+    assert parser.parse_args(["resume", "x", "--workers", "3"]).workers == 3
+    for bad_arguments in [["run", "--workers", "0"], ["run", "--models", "gemini"],
+                          ["run", "--first-pass-only"]]:
+        with pytest.raises(SystemExit):
+            parser.parse_args(bad_arguments)
 
 
 def test_the_start_of_an_id_is_enough():

@@ -15,7 +15,9 @@ The wrapper is what makes a tool safe to use. For every call it:
 import hashlib
 import json
 import mimetypes
+import os
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -24,12 +26,13 @@ from smolagents.utils import Retrying
 from urllib3.util import parse_url
 
 from gaia_agent import checks, config, prompts, spending
+from gaia_agent.attachment_reader import IMAGE_EXTENSIONS
 from gaia_agent.models import (
     SpendingLimitReachedError,
-    ask_about_image,
+    ask_model,
     describe_error_chain,
-    is_daily_quota_error,
     is_temporary_error,
+    load_image,
 )
 from gaia_agent.web_page import BlockedAddressError, VisitWebpageTool
 from gaia_agent.web_search import WebSearchTool
@@ -48,8 +51,6 @@ TOOL_LEVELS = {
     "visit_webpage": 2,
     "wikipedia_search": 1,
     "ask_media": 2,
-    "read_spreadsheet": 2,
-    "read_text_attachment": 3,
 }
 
 SEARCH_TOOLS = ["web_search", "wikipedia_search"]  # a repeated query is blocked for these
@@ -57,11 +58,7 @@ WEB_TOOLS = ["web_search", "visit_webpage", "wikipedia_search"]  # their output 
 WIKIPEDIA_LINK_LABEL = "**Read more:**"  # the Wikipedia tool ends with this and the address
 NO_RESULTS_SIGN = "No results found"  # DuckDuckGo's error for a search that finds nothing
 
-SPREADSHEET_EXTENSIONS = [".xlsx", ".xls", ".xlsm"]
-
 # Files that only the media tool can understand, with the type we tell Gemini they are.
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
-
 MEDIA_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -88,25 +85,20 @@ MEDIA_RETRY_WAIT_SECONDS = 20
 # =====================================================================
 
 class AttemptContext:
-    """Everything the tools and the checks need to know about the current attempt."""
+    """Everything the tools need to know about the current attempt."""
 
-    def __init__(self, question, pass_number, run_log, guard, attachment_path=None):
+    def __init__(self, question, attempt_name, run_log, guard, attachment_path=None):
         self.question = question
-        self.pass_number = pass_number
+        self.attempt_name = attempt_name
         self.run_log = run_log
         self.guard = guard
-        self.attachment_path = attachment_path
+        self.attachment_path = attachment_path  # only set for a file that ask_media can take
 
         self.model = None  # the LoggedModel of this attempt
         self.model_id = None
         self.agent = None
 
         self.tool_calls = []  # one dict per tool call, oldest first
-        self.unhelpful_streak = 0  # unhelpful results in a row
-        self.checklist = []  # the latest checklist the agent wrote
-        self.proposed_answers = []  # every answer the agent tried to give
-        self.failed_answer_checks = 0
-        self.daily_quota_reached = False
 
     @property
     def current_step(self):
@@ -116,11 +108,11 @@ class AttemptContext:
         return self.agent.step_number
 
     def log(self, event_type, **details):
-        """Write an event, with the question, pass and step filled in."""
+        """Write an event, with the question, attempt and step filled in."""
         self.run_log.write_event(
             event_type,
             task_id=self.question.get("task_id"),
-            pass_number=self.pass_number,
+            attempt_name=self.attempt_name,
             step_number=self.current_step,
             **details,
         )
@@ -134,8 +126,7 @@ def find_media_model(context, source):
     """Decide which model looks at the media.
 
     Returns:
-        The model name (str): the thinking model for an attached image when it runs on
-        OpenRouter, otherwise Gemini.
+        The model name (str): the thinking model for an attached image, otherwise Gemini.
     """
     if source != "attachment" or context.attachment_path is None or not context.model_id:
         return config.MEDIA_MODEL
@@ -181,14 +172,24 @@ def read_cache(cache_path):
 
     try:
         return json.loads(cache_path.read_text(encoding="utf-8"))["output"]
-    except (json.JSONDecodeError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         return None  # a damaged file, so we simply run the tool again
 
 
 def write_cache(cache_path, output):
-    """Save one tool output for later runs."""
+    """Save one tool output for later runs.
+
+    Several processes can save the same result at once. Each one writes its own temporary file
+    and then puts it in place, so a saved result is never half written.
+    """
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps({"output": output}), encoding="utf-8")
+    temporary_path = cache_path.with_name(f"{cache_path.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    temporary_path.write_text(json.dumps({"output": output}), encoding="utf-8")
+
+    try:
+        temporary_path.replace(cache_path)
+    except OSError:
+        temporary_path.unlink(missing_ok=True)  # another process is using the file, so keep that
 
 
 # =====================================================================
@@ -235,7 +236,6 @@ def finish_call(context, tool_name, ladder_level, inputs, output, start_time,
         "error": error,
         "ran": ran,
         "succeeded": succeeded,
-        "verdict": None,  # filled in later, from the agent's thoughts
     })
 
     context.log(
@@ -355,11 +355,6 @@ def run_guarded_call(inner_tool, context, ladder_level, inputs):
             return finish_call(context, tool_name, ladder_level, inputs, message, start_time,
                                problem="blocked", ran=False)
         except Exception as error:
-            # When Gemini is used up but another model does the thinking, only this tool fails.
-            shares_account = spending.find_account(context.model_id or "") == spending.GEMINI
-            if is_daily_quota_error(error) and shares_account:
-                context.daily_quota_reached = True
-
             message = prompts.TOOL_FAILED_MESSAGE.format(tool=tool_name, error=error)
             # A search that found nothing did run. One that crashed may be tried again.
             found_nothing = any(
@@ -513,7 +508,8 @@ class AskMediaTool(Tool):
     def forward(self, question: str, source: str) -> str:
         # The request is logged and paid for by the thinking model itself.
         if find_media_model(self.context, source) != config.MEDIA_MODEL:
-            return ask_about_image(self.context.model, question, self.context.attachment_path)
+            image = load_image(self.context.attachment_path)
+            return ask_model(self.context.model, question, "media", [image])
 
         media_part = self.make_media_part(source)
         client = create_media_client()
@@ -528,9 +524,6 @@ class AskMediaTool(Tool):
 
         if spending.is_limit_reached(config.MEDIA_MODEL):
             raise SpendingLimitReachedError("The Gemini spending limit is reached")
-
-        if self.context.model is not None and hasattr(self.context.model, "wait_for_turn"):
-            self.context.model.wait_for_turn()
 
         start_time = time.time()
         try:
@@ -558,8 +551,11 @@ class AskMediaTool(Tool):
     def record_request(self, question, source, output, input_tokens, output_tokens,
                        start_time, error):
         """Count and log one request to the media model."""
+        cost_usd = None
         if self.context.model is not None and hasattr(self.context.model, "count_request"):
-            self.context.model.count_request(input_tokens, output_tokens, config.MEDIA_MODEL)
+            cost_usd = self.context.model.count_request(
+                input_tokens, output_tokens, config.MEDIA_MODEL
+            )
 
         self.context.log(
             "model_call",
@@ -569,52 +565,10 @@ class AskMediaTool(Tool):
             output=output,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            cost_usd=cost_usd,
             duration_seconds=round(time.time() - start_time, 2),
             error=error,
         )
-
-
-class ReadSpreadsheetTool(Tool):
-    """Reads the attached spreadsheet. It takes no input, so no other file can be opened."""
-
-    name = "read_spreadsheet"
-    description = prompts.SPREADSHEET_DESCRIPTION
-    inputs = {}
-    output_type = "string"
-
-    def __init__(self, attachment_path):
-        super().__init__()
-        self.attachment_path = attachment_path
-
-    def forward(self) -> str:
-        import pandas as pd
-
-        # sheet_name=None reads EVERY sheet, as a dict of sheet name -> table.
-        sheets = pd.read_excel(self.attachment_path, sheet_name=None)
-
-        parts = []
-        for sheet_name, sheet_df in sheets.items():
-            rows = sheet_df.to_csv(index=False)
-            parts.append(f"Sheet: {sheet_name}\n{rows}")
-
-        return "\n".join(parts)
-
-
-class ReadTextAttachmentTool(Tool):
-    """Reads the attached text file. It takes no input, so no other file can be opened."""
-
-    name = "read_text_attachment"
-    description = prompts.TEXT_ATTACHMENT_DESCRIPTION
-    inputs = {}
-    output_type = "string"
-
-    def __init__(self, attachment_path):
-        super().__init__()
-        self.attachment_path = attachment_path
-
-    def forward(self) -> str:
-        # errors="replace" shows a placeholder for a broken character instead of crashing.
-        return Path(self.attachment_path).read_text(encoding="utf-8", errors="replace")
 
 
 # =====================================================================
@@ -633,18 +587,11 @@ def build_tools(context):
     """Create the tools for this attempt.
 
     Returns:
-        A list of GuardedTool objects. A file reader is only added when there is a file.
+        A list of GuardedTool objects.
     """
     inner_tools = make_web_tools(context)
     inner_tools.append(VisitWebpageTool(context.guard.blocked_url_reason))
     inner_tools.append(AskMediaTool(context))
-
-    if context.attachment_path is not None:
-        extension = Path(context.attachment_path).suffix.lower()
-        if extension in SPREADSHEET_EXTENSIONS:
-            inner_tools.append(ReadSpreadsheetTool(context.attachment_path))
-        elif extension not in MEDIA_TYPES:
-            inner_tools.append(ReadTextAttachmentTool(context.attachment_path))
 
     guarded_tools = []
     for inner_tool in inner_tools:

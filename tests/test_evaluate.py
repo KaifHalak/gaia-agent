@@ -74,22 +74,26 @@ def test_the_same_seed_gives_the_same_practice_set(downloaded_files):
     assert evaluate.build_practice_set() == evaluate.build_practice_set(refresh=True)
 
 
-def test_score_run_is_an_exact_match_after_stripping(downloaded_files):
+def test_score_run_gives_both_scores(downloaded_files):
     questions = evaluate.build_practice_set()
     log = RunLog.create("practice", {})
-    for question, answer in zip(questions, ["made up  ", "Made Up"]):
+    for question, answer in zip(questions, ["made up  ", "Made Up", ""]):
         log.write_result(
-            {"task_id": question["task_id"], "pass_number": 1, "final_answer": answer}
+            {"task_id": question["task_id"], "attempt_name": "first", "final_answer": answer}
         )
 
     scores = evaluate.score_run(log.run_folder)
 
-    assert scores == {questions[0]["task_id"]: True, questions[1]["task_id"]: False}
+    assert scores == {
+        questions[0]["task_id"]: {"strict": True, "gaia": True},
+        questions[1]["task_id"]: {"strict": False, "gaia": True},
+        questions[2]["task_id"]: {"strict": False, "gaia": False},
+    }
 
 
 def test_score_run_refuses_course_questions():
     log = RunLog.create("real", {})
-    log.write_result({"task_id": "course-1", "pass_number": 1, "final_answer": "x"})
+    log.write_result({"task_id": "course-1", "attempt_name": "first", "final_answer": "x"})
 
     with pytest.raises(ValueError, match="course"):
         evaluate.score_run(log.run_folder)

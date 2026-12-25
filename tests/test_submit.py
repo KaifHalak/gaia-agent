@@ -42,8 +42,8 @@ def make_run(number_of_answers=20):
     """Write a run that answers the first few questions."""
     log = RunLog.create("real", {})
     for number, question in enumerate(QUESTIONS[:number_of_answers]):
-        log.write_result({"task_id": question["task_id"], "pass_number": 1,
-                          "status": "answered", "final_answer": f" answer {number} ", "flags": []})
+        log.write_result({"task_id": question["task_id"], "attempt_name": "first",
+                          "status": "answered", "final_answer": f" answer {number} "})
 
     return log.run_folder
 

@@ -64,7 +64,7 @@ def serve(monkeypatch, responses):
 
 
 def make_visit_tool():
-    context = tools.AttemptContext(QUESTION, 1, FakeRunLog(), LeakGuard(QUESTION))
+    context = tools.AttemptContext(QUESTION, "first", FakeRunLog(), LeakGuard(QUESTION))
     inner_tool = web_page.VisitWebpageTool(context.guard.blocked_url_reason)
 
     return tools.GuardedTool(inner_tool, context, 2), context

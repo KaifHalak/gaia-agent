@@ -103,3 +103,27 @@ def test_the_preview_of_a_published_run_is_removed():
 
     assert "the secret" not in clean_text
     assert "Town history" in clean_text
+
+
+def test_blocks_talk_about_the_benchmark():
+    guard = LeakGuard(QUESTION)
+
+    for text in [
+        "We test on the GAIA benchmark.",
+        "GAIA is hard for an AI agent.",
+        "Which LLM tops GAIA?",
+    ]:
+        assert guard.blocked_text_reason(text) == "discusses the benchmark", text
+
+    for text in [
+        "The Gaia mission is a benchmark for star maps.",
+        "GAIA measured a billion stars.",
+        "GAIAX benchmark",
+    ]:
+        assert guard.blocked_text_reason(text) is None, text
+
+
+def test_a_question_about_gaia_may_read_about_it():
+    guard = LeakGuard({"task_id": "x", "question": "Who made the GAIA benchmark?"})
+
+    assert guard.blocked_text_reason("The GAIA benchmark was made by a team.") is None

@@ -8,16 +8,17 @@ Every run gets its own folder, which holds three files:
 
 JSONL = one JSON object per line. The purpose of this is that we can keep adding lines to the
 end of the file, so if the program stops halfway we still have everything before that.
+
+Several processes write into the same run at once, so every write holds the shared lock.
 """
 
 import json
 import math
 import subprocess
-import threading
 from datetime import datetime
 from pathlib import Path
 
-from gaia_agent import config
+from gaia_agent import config, shared_lock
 
 
 # =====================================================================
@@ -25,7 +26,9 @@ from gaia_agent import config
 # =====================================================================
 
 SECRET_REPLACEMENT = "[removed]"  # written in place of a key or token
-FINISH_STATUSES = ["finished", "stopped_quota"]  # the only two ways a run can end
+# The only ways a run can end. All but "finished" can be carried on with resume.
+FINISH_STATUSES = ["finished", "stopped_quota", "stopped_run_cost", "interrupted"]
+FORMAT_VERSION = 2  # version 1 had two passes and flags, and its logs look different
 FOLDER_TIME_FORMAT = "%Y-%m-%d_%H%M"  # for example 2026-12-25_1830
 
 
@@ -174,19 +177,15 @@ class RunLog:
 
         self.run_id = self.run_folder.name  # the folder name is the run id
         self.settings = settings
-        self.show_event = None  # main.py puts the live view here, tests leave it empty
 
         self.run_file = self.run_folder / "run.json"
         self.events_file = self.run_folder / "events.jsonl"
         self.results_file = self.run_folder / "results.jsonl"
 
-        # smolagents runs the agent's code in another thread, so two threads can try to write
-        # at the same time. The lock makes them take turns.
-        self.lock = threading.Lock()
-
         # A resumed run already has these files. We only repair a half-finished last line.
-        end_with_new_line(self.events_file)
-        end_with_new_line(self.results_file)
+        with shared_lock.hold():
+            end_with_new_line(self.events_file)
+            end_with_new_line(self.results_file)
 
         if not self.run_file.exists():
             run_information = {
@@ -195,8 +194,10 @@ class RunLog:
                 "ended_at": None,
                 "status": "running",
                 "git_commit": find_git_commit(),
-                "first_pass_model": config.FIRST_PASS_MODEL,
-                "second_pass_model": config.SECOND_PASS_MODEL,
+                "format_version": FORMAT_VERSION,
+                "first_model": config.FIRST_MODEL,
+                "second_model": config.SECOND_MODEL,
+                "tie_break_model": config.TIE_BREAK_MODEL,
                 "prompt_version": config.PROMPT_VERSION,
                 "max_steps_per_attempt": config.MAX_STEPS_PER_ATTEMPT,
                 "settings": settings,
@@ -239,22 +240,19 @@ class RunLog:
 
     # ---- Writing ----
 
-    def write_event(self, event_type, task_id=None, pass_number=None, step_number=None, **details):
+    def write_event(self, event_type, task_id=None, attempt_name=None, step_number=None, **details):
         """Add one event to events.jsonl. Extra named values are saved along with it."""
         event = {
             "time": current_time(),
             "run_id": self.run_id,
             "event_type": event_type,
             "task_id": task_id,
-            "pass_number": pass_number,
+            "attempt_name": attempt_name,
             "step_number": step_number,
         }
         event.update(details)
 
         self._append_line(self.events_file, event)
-
-        if self.show_event is not None:
-            self.show_event(clean_value(event))  # cleaned, so no key reaches the screen
 
     def write_result(self, result):
         """Add the result of one attempt to results.jsonl."""
@@ -264,7 +262,7 @@ class RunLog:
         """Clean a record and add it to the end of a file as one line."""
         line = json.dumps(clean_value(record), ensure_ascii=False)
 
-        with self.lock:
+        with shared_lock.hold():
             # Closing the file (end of the with block) flushes the line to disk straight away.
             with file_path.open("a", encoding="utf-8") as log_file:
                 log_file.write(line + "\n")
@@ -276,6 +274,16 @@ class RunLog:
 
     # ---- Reading ----
 
+    def is_from_version_one(self):
+        """Returns True if this run was made by the first version of the agent."""
+        run_information = self.read_run_information()
+
+        return run_information.get("format_version") != FORMAT_VERSION
+
+    def read_run_information(self):
+        """Returns the content of run.json (dict)."""
+        return json.loads(self.run_file.read_text(encoding="utf-8"))
+
     def read_results(self):
         """Returns every line of results.jsonl as a list of dicts, oldest first."""
         return read_json_lines(self.results_file)
@@ -286,10 +294,11 @@ class RunLog:
 
     # ---- Finishing ----
 
-    def finish(self, status):
+    def finish(self, status, wall_seconds=0.0):
         """Write the end time, the status and the totals to run.json.
 
         The totals are counted from the files, so a resumed run includes its earlier work.
+        wall_seconds is the real time this part of the run took, and is added to earlier parts.
         """
         if status not in FINISH_STATUSES:
             raise ValueError(f"Status must be one of {FINISH_STATUSES}, not {status!r}")
@@ -297,6 +306,7 @@ class RunLog:
         total_requests = 0
         total_input_tokens = 0
         total_output_tokens = 0
+        total_cost_usd = 0.0
         for event in self.read_events():
             if event.get("event_type") != "model_call":
                 continue
@@ -305,13 +315,15 @@ class RunLog:
             # "or 0" covers a failed call, where the token count is None.
             total_input_tokens += event.get("input_tokens") or 0
             total_output_tokens += event.get("output_tokens") or 0
+            total_cost_usd += event.get("cost_usd") or 0.0
 
         total_seconds = 0.0
         for result in self.read_results():
             total_seconds += result.get("seconds") or 0.0
 
-        with self.lock:
-            run_information = json.loads(self.run_file.read_text(encoding="utf-8"))
+        with shared_lock.hold():
+            run_information = self.read_run_information()
+            earlier_wall_seconds = run_information.get("totals", {}).get("wall_seconds", 0.0)
             run_information["status"] = status
             run_information["ended_at"] = current_time()
             run_information["totals"] = {
@@ -319,13 +331,19 @@ class RunLog:
                 "input_tokens": total_input_tokens,
                 "output_tokens": total_output_tokens,
                 "seconds": round(total_seconds, 1),
+                "wall_seconds": round(earlier_wall_seconds + wall_seconds, 1),
+                "cost_usd": round(total_cost_usd, 6),
             }
             self._write_run_file(run_information)
 
 
 # =====================================================================
-# Choosing between the two attempts
+# Choosing between the attempts
 # =====================================================================
+
+# The attempt that counts is the first of these that has an answer.
+ATTEMPTS_BY_TRUST = ["tie_break", "first", "second"]
+
 
 def has_answer(result):
     """Returns True if this attempt ended with a non-empty final answer."""
@@ -336,48 +354,48 @@ def has_answer(result):
     return str(final_answer).strip() != ""
 
 
+def group_attempts(results):
+    """Sort the attempts by question.
+
+    A resumed run can hold two lines for the same attempt. Later lines overwrite earlier ones
+    here, so the newest line is the one we keep.
+
+    Returns:
+        A dict of task_id -> dict of attempt_name -> result.
+    """
+    attempts_of_each_task = {}
+    for result in results:
+        attempts = attempts_of_each_task.setdefault(result["task_id"], {})
+        attempts[result["attempt_name"]] = result
+
+    return attempts_of_each_task
+
+
+def choose_final_result(attempts):
+    """Pick the attempt that counts for one question.
+
+    attempts is a dict of attempt_name -> result.
+
+    Returns:
+        The tie-break if it has an answer, else the first, else the second. When none has an
+        answer, the most trusted of the attempts.
+    """
+    existing_results = [attempts[name] for name in ATTEMPTS_BY_TRUST if name in attempts]
+    for result in existing_results:
+        if has_answer(result):
+            return result
+
+    return existing_results[0]
+
+
 def choose_final_results(results):
     """Pick the attempt that counts for every question.
-
-    The second attempt wins only if it answered without any flag. Otherwise the first one
-    stays, unless the first has no answer and the second has one.
 
     Returns:
         A dict of task_id -> the chosen result (dict).
     """
-    # ---- Group the attempts of each question by pass number ----
-
-    # A resumed run can hold two lines for the same attempt (the first one hit the quota).
-    # Later lines overwrite earlier ones here, so the newest line is the one we keep.
-    attempts_of_each_task = {}
-    for result in results:
-        attempts = attempts_of_each_task.setdefault(result["task_id"], {})
-        attempts[result["pass_number"]] = result
-
-    # ---- Choose one attempt per question ----
-
     final_results = {}
-    for task_id, attempts in attempts_of_each_task.items():
-        first_attempt = attempts.get(1)
-        second_attempt = attempts.get(2)
-
-        if second_attempt is None:
-            final_results[task_id] = first_attempt
-            continue
-        if first_attempt is None:
-            final_results[task_id] = second_attempt
-            continue
-
-        second_is_clean = (
-            second_attempt.get("status") == "answered"
-            and not second_attempt.get("flags")
-            and has_answer(second_attempt)
-        )
-        only_second_has_answer = not has_answer(first_attempt) and has_answer(second_attempt)
-
-        if second_is_clean or only_second_has_answer:
-            final_results[task_id] = second_attempt
-        else:
-            final_results[task_id] = first_attempt
+    for task_id, attempts in group_attempts(results).items():
+        final_results[task_id] = choose_final_result(attempts)
 
     return final_results

@@ -60,28 +60,49 @@ WIKIPEDIA_USER_AGENT = "GaiaCourseAgent/1.0"
 # Models
 # =====================================================================
 
-# The models of a run, chosen with "main.py run --models <name>": (first pass, second pass).
-# A name with a "/" goes through OpenRouter, the others go straight to Gemini.
-MODEL_SETS = {
-    "gemini": ("gemini-3.8-flash", "gemini-helium"),
-    "deepseek": ("deepseek/deepseek-v4.1-flash-1214", "deepseek/deepseek-v4.1-flash-1214"),
-}
-DEFAULT_MODEL_SET = "gemini"
+# Every question is tried by two cheap models at once. When their answers differ, a stronger
+# model makes a third attempt. A name with a "/" goes through OpenRouter.
+FIRST_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+SECOND_MODEL = "anthropic/claude-haiku-5.5"
+TIE_BREAK_MODEL = "anthropic/claude-sonnet-5.6"
 
-# First pass: the base model answers every question. Flash-Lite was cheaper, but in our first
-# run it used up all its steps, so its failed attempts cost money for nothing.
-# Second pass: the stronger model retries ONLY the questions we are not sure about.
-FIRST_PASS_MODEL = os.getenv("FIRST_PASS_MODEL", MODEL_SETS[DEFAULT_MODEL_SET][0])
-SECOND_PASS_MODEL = os.getenv("SECOND_PASS_MODEL", MODEL_SETS[DEFAULT_MODEL_SET][1])
-
-# Audio and videos always go to Gemini, whichever model does the thinking. Images go to the
-# thinking model itself when it runs on OpenRouter.
+# Audio, video and PDF files always go to Gemini, whichever model does the thinking.
+# Images go to the thinking model itself.
 MEDIA_MODEL = "gemini-3.8-flash"
 
-# The free tier also limits how many requests we can send per minute.
-# smolagents waits between requests so that we stay under this number.
-MAX_REQUESTS_PER_MINUTE = int(os.getenv("MAX_REQUESTS_PER_MINUTE", "5"))
-OPENROUTER_REQUESTS_PER_MINUTE = 20
+# Many companies host the same model on OpenRouter. We refuse every host that asks more than
+# this, in US dollars per 1 million tokens: (input, output).
+MODEL_MAX_PRICES_USD = {
+    FIRST_MODEL: (0.15, 0.60),
+    SECOND_MODEL: (0.13, 0.65),
+    TIE_BREAK_MODEL: (2.60, 13.00),
+}
+
+# How hard a model thinks before it answers. A model that is not listed keeps its own setting.
+REASONING_EFFORT = {
+    SECOND_MODEL: "medium",
+    TIE_BREAK_MODEL: "medium",
+}
+
+# Each process waits between its requests so that it stays under this number.
+OPENROUTER_REQUESTS_PER_MINUTE = 120
+REQUEST_TIMEOUT_SECONDS = 300  # a model request that takes longer than this is given up
+
+
+# =====================================================================
+# Running
+# =====================================================================
+
+# How many attempts run at the same time, each one in its own process. Threads would not help,
+# because smolagents runs the agent's code in pure Python, which keeps one processor busy.
+WORKERS = 12
+
+# A process that dies (ie out of memory) is replaced, and its attempt is run once more.
+CRASH_RETRIES = 1
+
+# How long a process waits for the shared lock. It is only ever held for a few milliseconds, so
+# waiting this long means that its holder died.
+LOCK_WAIT_SECONDS = 30
 
 
 # =====================================================================
@@ -92,19 +113,20 @@ OPENROUTER_REQUESTS_PER_MINUTE = 20
 FLASH_DISCOUNT_END = date(2026, 12, 31)
 FLASH_PRICE = (0.75, 3.75) if date.today() <= FLASH_DISCOUNT_END else (1.50, 7.50)
 
-# Prices in US dollars per 1 million tokens: (input, output).
+# Prices in US dollars per 1 million tokens: (input, output). Only used to ESTIMATE a cost,
+# when the service does not tell us what it charged.
 MODEL_PRICES_USD = {
-    "gemini-3.5-flash-lite": (0.30, 2.50),
     "gemini-3.8-flash": FLASH_PRICE,
-    "gemini-helium": (1.50, 7.50),
-    "gemini-4-carbon": (4.00, 20.00),
     "deepseek-v4.1-flash-1214": (0.15, 0.60),
+    "claude-haiku-5.5": (0.10, 0.50),
+    "claude-sonnet-5.6": (2.00, 10.00),
 }
 
 RINGGIT_PER_USD = 4.16  # exchange rate on 2026-12-25
-SPENDING_LIMIT_USD = 10 / RINGGIT_PER_USD  # RM10 of Gemini for the whole project, over all runs
-OPENROUTER_LIMIT_USD = 5 / RINGGIT_PER_USD  # RM5 of OpenRouter, counted separately
-SPENDING_FILE = DATA_FOLDER / "spending.json"
+GEMINI_LIMIT_USD = 3 / RINGGIT_PER_USD  # RM3 of Gemini for the whole rebuild, over all runs
+OPENROUTER_LIMIT_USD = 15 / RINGGIT_PER_USD  # RM15 of OpenRouter, counted separately
+MAX_RUN_COST_USD = 6 / RINGGIT_PER_USD  # after RM6 one run starts no new attempts
+SPENDING_FILE = DATA_FOLDER / "spending_rebuild.json"
 
 
 # =====================================================================
@@ -113,12 +135,11 @@ SPENDING_FILE = DATA_FOLDER / "spending.json"
 
 # One step = the agent writes code, the code runs, the agent sees the result.
 # This is the limit for one attempt at ONE question, not for the whole run.
-MAX_STEPS_PER_ATTEMPT = 12
+MAX_STEPS_PER_ATTEMPT = 20
 
-# The longest reply the agent may write in one step, in tokens. The hidden thinking of the model
-# counts as well, so a much lower number could cut off a good reply. A normal step needs 150-400.
-MAX_REPLY_TOKENS = 4096
-OPENROUTER_MAX_REPLY_TOKENS = 12_000  # these models think longer, and cost much less
+# The longest reply a model may write in one request, in tokens. The hidden thinking of the model
+# counts as well, so a much lower number could cut off a good reply.
+MAX_REPLY_TOKENS = 16_000
 
 # smolagents stops a code snippet after 30 seconds by default, and that includes the tools
 # it calls. Watching a video or listening to audio can take longer, so we raise it.
@@ -129,6 +150,16 @@ CODE_TIMEOUT_SECONDS = 300
 # string is left out too, because string.Formatter can read hidden attributes (ie our keys).
 EXTRA_ALLOWED_IMPORTS = ["json", "decimal", "fractions"]
 
+# The most text of an attached file that is put into the task, in characters.
+MAX_ATTACHMENT_CHARACTERS = 100_000
+
+# What the model is reminded of when we ask it once more for the answer only.
+MAX_NOTE_CHARACTERS_PER_STEP = 6_000
+MAX_NOTE_CHARACTERS = 60_000
+
+# An "answer" with more words than this is an explanation, not an answer.
+MAX_ANSWER_WORDS = 50
+
 
 # =====================================================================
 # Checking tool results
@@ -137,12 +168,6 @@ EXTRA_ALLOWED_IMPORTS = ["json", "decimal", "fractions"]
 # Two search queries count as "the same" when this share of their words overlaps.
 # For example, 0.9 means 9 out of 10 different words appear in both queries.
 SAME_QUERY_WORD_OVERLAP = 0.9
-
-# After this many unhelpful results in a row, we tell the agent to change direction.
-MAX_UNHELPFUL_RESULTS_IN_A_ROW = 2
-
-# How much of the agent's collected evidence we show to the model that checks the answer.
-MAX_EVIDENCE_CHARACTERS = 40_000
 
 
 # =====================================================================
@@ -168,4 +193,4 @@ LEAK_MATCH_WORDS = 12
 
 MAX_LOGGED_CHARACTERS = 50_000  # longer texts are cut in the log
 NUMBER_OF_PRACTICE_QUESTIONS = 33  # every Level 1 question with a known answer, minus the 20 of the course
-PROMPT_VERSION = "4"  # raise this whenever a prompt changes, so runs can be compared
+PROMPT_VERSION = "5"  # raise this whenever a prompt changes, so runs can be compared
