@@ -10,7 +10,9 @@ answers 20 GAIA Level 1 questions, scored by exact match.
 
 - Required score: 30% (6 of 20)
 - Target: 100%
-- Start on free services. Pay for a model only if recorded results show it is worth it.
+- Spend as little as possible. The Gemini credit is shared with other projects, so use
+  `gemini-3.8-flash` first and `gemini-helium` only for flagged questions, and no top-priced
+  models (decided 2026-12-25, after Flash-Lite failed the first test question). Other services stay free.
 - The score must be earned: the agent never sees the published answers.
 - Use an existing agent framework. Don't build our own.
 
@@ -83,7 +85,7 @@ Each part has one job and can be tested alone.
 | `config` | Model names, limits and paths. Reads keys from `.env`. |
 | `questions` | Fetch the 20 questions from the course API and cache them |
 | `attachments` | Fetch allowed attachments: course API first, then the GAIA dataset |
-| `guard` | Block sources that leak answers; cache tool results |
+| `guard` | Block sources that leak answers, including published benchmark runs on code websites; cache tool results |
 | `tools` | Tools given to the agent. Each is wrapped by the guard and the logger. |
 | `agent` | Build the `CodeAgent` with its instructions and limits |
 | `checks` | Check tool results, repeated queries and final answers |
@@ -109,8 +111,8 @@ tool with the guard and logger does not count as making it custom.
 
 | Need | Start with | Upgrade if logs show a problem |
 |---|---|---|
-| Web search | L1 DuckDuckGo search | L2 Tavily (1,000 free credits a month) |
-| Web pages | L1 `VisitWebpageTool` | L2 HTML and PDF libraries, with find-in-page |
+| Web search | L2 Tavily (1,000 free credits a month), DuckDuckGo as backup (moved up on 2026-12-25) | Not expected |
+| Web pages | L2 requests, markdownify and pypdf, with find-in-page (moved up on 2026-12-25) | Not expected |
 | Wikipedia | L1 `WikipediaSearchTool` | L2 Wikipedia API with tables and past versions |
 | Calculation | L1 Python execution | Not expected |
 | Audio | L1 `SpeechToTextTool` | L2 Gemini audio, also used if local speech-to-text is impractical on the 4 GB GPU |
@@ -123,7 +125,9 @@ tool with the guard and logger does not count as making it custom.
 Weak spots already seen in the Level 1 tools, to watch for in the first logs:
 
 - The Wikipedia tool uses plain text, which drops table contents.
-- The page reader treats PDFs as HTML and truncates at 40,000 characters.
+
+The built-in page reader was replaced before the first run. A live check showed that
+Wikipedia refuses it (403) and that it returns PDFs as raw data.
 
 ## 6. Answer protection
 
@@ -141,7 +145,9 @@ metadata files and web pages that republish them.
   12 or more consecutive words of the current question. Each block is logged.
 - The agent's code may import only a short list of safe standard modules. It has no
   networking modules, and no pandas, because pandas can open URLs.
-- Keys and the Hugging Face token are never passed to the agent or its prompt.
+- Keys and the Hugging Face token are never passed to the agent or its prompt. Its code
+  runs in a stricter version of the smolagents executor (`executor.py`), because a test
+  showed that `str.format` could read them from memory. Tool calls holding a key are refused.
 
 Limits: a model may have seen GAIA during training, and we cannot detect that. The
 local Python executor reduces risk but is not a full sandbox.
@@ -165,7 +171,8 @@ local Python executor reduces risk but is not a full sandbox.
    steps. A second failure flags the question. The answer from before the check is also
    saved, because checking can sometimes replace a correct answer.
 4. **Format:** a separate model call applies the question's format rules. It may not
-   change facts. The answer before and after formatting is saved.
+   change facts. The answer before and after formatting is saved. Plain code then removes small marks: `9...Nf6!`
+   becomes `Nf6`, and a short answer loses its full stop.
 5. **Save:** write the result and logs before starting the next question.
 
 ### Question checklist
@@ -245,7 +252,7 @@ runs/
   2026-12-25_1830_flash-lite/
     run.json            settings and totals
     events.jsonl        every event, in order
-    results.jsonl       one line per question
+    results.jsonl       one line per attempt at a question
     summary.md          readable overview
 ```
 

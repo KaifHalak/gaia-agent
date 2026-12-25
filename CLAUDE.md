@@ -48,3 +48,8 @@ Don't switch the main thread's model to save tokens. Delegate instead.
 ### If you are a subagent
 
 This section is for the main thread. Do the task yourself and don't delegate further.
+
+## Coding style
+
+Write all code, comments and docstrings with the user's `voice` skill (its programming
+style). This applies to subagents too: they must load the skill before writing code.

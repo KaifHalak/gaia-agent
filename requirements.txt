@@ -1,0 +1,13 @@
+smolagents[toolkit,litellm]==1.26.2
+wikipedia-api
+huggingface_hub
+google-genai
+pandas
+openpyxl
+pyarrow
+python-dotenv
+requests
+pytest
+pypdf
+rich
+markdownify
